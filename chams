@@ -1,0 +1,372 @@
+-- CRAZY COOL CHAMS — full-screen static spiral-galaxy player silhouettes
+-- Client-side visual effect for the Drawing Shader API used in the supplied example.
+-- F6: toggle visuals | End: unload
+-- Live settings: getgenv().CrazyCoolChams.Config
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local LocalPlayer = Players.LocalPlayer
+assert(LocalPlayer, "Crazy Cool Chams must run on the client")
+
+-- Match the supplied shader setup: black is the private silhouette key.
+local KEY = Color3.fromRGB(0, 0, 0)
+local ENV = getgenv and getgenv() or _G
+
+local Config = {
+    Enabled = true,
+    Tolerance = 0.002,
+    Thickness = 1.25,
+    FillAlpha = 1,
+    WaveScale = 260,
+}
+
+local old = ENV.CrazyCoolChams
+if type(old) == "table" and type(old.Destroy) == "function" then
+    pcall(function() old:Destroy() end)
+end
+
+local Controller = { Config = Config, Running = true, Entries = {}, Connections = {} }
+ENV.CrazyCoolChams = Controller
+
+local function connect(signal, callback)
+    local connection = signal:Connect(callback)
+    table.insert(Controller.Connections, connection)
+    return connection
+end
+
+local vertexShader, pixelShader, createShader
+
+local function clearCharacter(character)
+    local entry = Controller.Entries[character]
+    if not entry then return end
+    if entry.Highlight then entry.Highlight:Destroy() end
+    Controller.Entries[character] = nil
+end
+
+local function attach(player, character)
+    if not Controller.Running or not Controller.Shader or player == LocalPlayer
+        or not character or not character.Parent then
+        return
+    end
+    clearCharacter(character)
+    local highlight = Instance.new("Highlight")
+    -- Internal chroma mask only; the shader replaces this color in the final image.
+    highlight.Name = "CrazyCoolChams_Mask"
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.FillColor = KEY
+    highlight.FillTransparency = 0
+    highlight.OutlineTransparency = 1
+    highlight.Adornee = character
+    highlight.Parent = character
+    Controller.Entries[character] = {
+        Player = player,
+        Character = character,
+        Highlight = highlight,
+    }
+end
+
+local playerConnections = {}
+local function watchPlayer(player)
+    if player == LocalPlayer or playerConnections[player] then return end
+    local connections = {}
+    playerConnections[player] = connections
+    table.insert(connections, player.CharacterAdded:Connect(function(character)
+        attach(player, character)
+    end))
+    table.insert(connections, player.CharacterRemoving:Connect(clearCharacter))
+    if player.Character then attach(player, player.Character) end
+end
+
+vertexShader = [[
+struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+VSOut main(uint id : SV_VertexID)
+{
+    VSOut o;
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}]]
+
+pixelShader = [[
+Texture2D Scene : register(t0);
+SamplerState Linear : register(s0);
+
+cbuffer Params : register(b0)
+{
+    float time;
+    float2 resolution;
+    float2 mouse;
+};
+
+cbuffer User : register(b1)
+{
+    float3 key;
+    float tolerance;
+    float thickness;
+    float fillAlpha;
+    float waveScale;
+};
+
+float mask(float2 uv)
+{
+    float3 sceneColor = Scene.Sample(Linear, uv).rgb;
+    return step(distance(sceneColor, key), tolerance);
+}
+
+float hash12(float2 p)
+{
+    p = frac(p * float2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return frac(p.x * p.y);
+}
+
+float noise2(float2 p)
+{
+    float2 cell = floor(p);
+    float2 local = frac(p);
+    local = local * local * (3.0 - 2.0 * local);
+    float a = hash12(cell);
+    float b = hash12(cell + float2(1.0, 0.0));
+    float c = hash12(cell + float2(0.0, 1.0));
+    float d = hash12(cell + float2(1.0, 1.0));
+    return lerp(lerp(a, b, local.x), lerp(c, d, local.x), local.y);
+}
+
+float fbm(float2 p)
+{
+    float value = 0.0;
+    float amplitude = 0.5;
+    [unroll]
+    for (int i = 0; i < 6; i++)
+    {
+        value += amplitude * noise2(p);
+        p = p * 2.03 + float2(17.1, 9.2);
+        amplitude *= 0.5;
+    }
+    return value;
+}
+
+float2 rotate2(float2 p, float angle)
+{
+    float s = sin(angle);
+    float c = cos(angle);
+    return float2(c * p.x - s * p.y, s * p.x + c * p.y);
+}
+
+float starLayer(float2 p, float scale, float threshold, float size, float phase)
+{
+    float2 cell = floor(p * scale);
+    float2 local = frac(p * scale) - 0.5;
+    float seed = hash12(cell + phase);
+    float seed2 = hash12(cell + float2(37.2, 81.7) + phase);
+    float2 starPosition = (float2(seed, seed2) - 0.5) * 0.78;
+    float radius = length(local - starPosition);
+    float starShape = 1.0 - smoothstep(size * 0.12, size, radius);
+    float rarity = saturate((seed - threshold) / max(1.0 - threshold, 0.001));
+    return starShape * rarity;
+}
+
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
+{
+    float4 col = Scene.Sample(Linear, uv);
+    float m = mask(uv);
+    // Grow the key mask by a pixel or two to cover antialiased silhouette edges.
+    float2 px = thickness / max(resolution, float2(1.0, 1.0));
+    [unroll]
+    for (int x = -2; x <= 2; x++)
+    {
+        [unroll]
+        for (int y = -2; y <= 2; y++)
+        {
+            m = max(m, mask(uv + float2(x, y) * px));
+        }
+    }
+
+    // Aspect-correct coordinates keep the galaxy round and sharp at 1080p, 1440p,
+    // ultrawide, and 4K instead of stretching with the viewport.
+    float tilePixels = max(waveScale, resolution.y * 0.22);
+    float2 field = (uv - 0.5) * resolution / tilePixels;
+    float2 tile = floor(field + 0.5);
+    float2 local = frac(field + 0.5) - 0.5;
+    float tileAngle = (hash12(tile + 19.7) - 0.5) * 1.1;
+    float2 p = rotate2(local * 2.7, tileAngle);
+    // Frozen phase: stars, clouds, and spiral arms do not animate.
+    float t = 0.0;
+
+    // Bright four-arm spiral with a compact luminous core, matching the reference.
+    float2 galaxyP = p * 2.25;
+    float radius = length(galaxyP);
+    float angle = atan2(galaxyP.y, galaxyP.x);
+    float armPhase = angle * 2.0 - log(radius + 0.055) * 3.25 - t * 0.62;
+    float armWave = 0.5 + 0.5 * cos(armPhase);
+    float armShape = pow(saturate(armWave), 8.0);
+    float outerFade = 1.0 - smoothstep(1.15, 1.75, radius);
+
+    // Layered gas and dust give the arms a cloudy, photographic texture.
+    float2 gasPoint = rotate2(galaxyP, sin(angle * 2.0 - t * 0.24) * 0.10);
+    float gas = fbm(gasPoint * 2.6 + float2(t * 0.055, -t * 0.032));
+    float gasFine = fbm(gasPoint * 7.2 - float2(t * 0.035, t * 0.026));
+    float cloud = saturate((gas * 0.68 + gasFine * 0.32 - 0.31) * 2.25);
+    float armCloud = armShape * (0.30 + cloud * 1.05) * outerFade;
+    float dustLane = smoothstep(0.68, 0.91,
+        0.5 + 0.5 * cos(armPhase + gas * 4.2 + gasFine * 2.0));
+
+    float3 galaxy = float3(0.002, 0.004, 0.018);
+    galaxy += float3(0.025, 0.075, 0.28) * cloud * outerFade * 0.48;
+    galaxy += float3(0.11, 0.045, 0.32) * armCloud * 0.55;
+    galaxy += float3(0.48, 0.36, 0.82) * armCloud * 0.70;
+    galaxy += float3(0.78, 0.84, 1.0) * pow(armCloud, 2.2) * 0.82;
+    galaxy *= 1.0 - dustLane * armCloud * 0.27;
+
+    // Dense pinpoints, a handful of bright stars, and a glowing galactic nucleus.
+    float starsFar = starLayer(p + tile * 2.3, 34.0, 0.70, 0.090, 2.0);
+    float starsMid = starLayer(p * 1.04 - tile * 1.7, 72.0, 0.855, 0.066, 17.0);
+    float starsNear = starLayer(p * 0.98 + tile * 3.8, 126.0, 0.965, 0.048, 41.0);
+    galaxy += float3(0.62, 0.76, 1.0) * starsFar * 0.65;
+    galaxy += float3(0.84, 0.88, 1.0) * starsMid * 1.15;
+    galaxy += float3(1.0, 0.92, 0.78) * starsNear * 1.8;
+    float nucleus = exp(-radius * 8.5);
+    galaxy += float3(1.0, 0.90, 0.78) * nucleus * 1.65;
+    galaxy += float3(0.48, 0.70, 1.0) * exp(-radius * 2.5) * 0.24;
+
+    // Soft milky-white highlights along the inner arms.
+    float innerArms = armShape * exp(-radius * 0.78) * outerFade;
+    galaxy += float3(0.88, 0.91, 1.0) * innerArms * (0.28 + cloud * 0.52);
+
+    float3 inside = saturate(galaxy * 1.18);
+
+    col.rgb = lerp(col.rgb, inside, m * fillAlpha);
+    return col;
+}]]
+
+createShader = function()
+    local effect = Drawing.new("Shader")
+    effect.Vertex = vertexShader
+    effect.Pixel = pixelShader
+    effect:Create()
+    effect:Set("key", KEY)
+    effect:Set("tolerance", Config.Tolerance)
+    effect:Set("thickness", Config.Thickness)
+    effect:Set("fillAlpha", Config.FillAlpha)
+    effect:Set("waveScale", Config.WaveScale)
+    return effect
+end
+
+local shaderOk, shaderResult = pcall(createShader)
+if shaderOk then
+    Controller.Shader = shaderResult
+else
+    warn("[CrazyCoolChams] Shader creation failed: " .. tostring(shaderResult))
+end
+
+local function setEnabled(enabled)
+    Config.Enabled = enabled == true
+    for _, entry in pairs(Controller.Entries) do
+        if entry.Highlight and entry.Highlight.Parent then
+            entry.Highlight.Enabled = Config.Enabled
+        end
+    end
+    if Controller.Shader then
+        pcall(function() Controller.Shader:Set("fillAlpha", Config.Enabled and Config.FillAlpha or 0) end)
+        Controller.Shader.Visible = Config.Enabled
+    end
+end
+
+function Controller:SetEnabled(enabled)
+    setEnabled(enabled)
+end
+
+function Controller:Refresh()
+    for character in pairs(self.Entries) do clearCharacter(character) end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character then attach(player, player.Character) end
+    end
+end
+
+function Controller:Destroy()
+    if not self.Running then return end
+    self.Running = false
+    for _, connection in ipairs(self.Connections) do connection:Disconnect() end
+    for _, connections in pairs(playerConnections) do
+        for _, connection in ipairs(connections) do connection:Disconnect() end
+    end
+    for character in pairs(self.Entries) do clearCharacter(character) end
+    if self.Shader then
+        pcall(function() self.Shader:Set("fillAlpha", 0) end)
+        pcall(function() self.Shader:Remove() end)
+        self.Shader = nil
+    end
+    if ENV.CrazyCoolChams == self then ENV.CrazyCoolChams = nil end
+end
+
+connect(Players.PlayerAdded, watchPlayer)
+connect(Players.PlayerRemoving, function(player)
+    if player.Character then clearCharacter(player.Character) end
+    local connections = playerConnections[player]
+    if connections then
+        for _, connection in ipairs(connections) do connection:Disconnect() end
+        playerConnections[player] = nil
+    end
+end)
+connect(UserInputService.InputBegan, function(input, processed)
+    if processed or UserInputService:GetFocusedTextBox() then return end
+    if input.KeyCode == Enum.KeyCode.F6 then
+        Controller:SetEnabled(not Config.Enabled)
+    elseif input.KeyCode == Enum.KeyCode.End then
+        Controller:Destroy()
+    end
+end)
+
+local function updateShaderVisibility()
+    if not Controller.Running then return end
+    local camera = workspace.CurrentCamera
+    if not camera then
+        if Controller.Shader then Controller.Shader.Visible = false end
+        return
+    end
+    local menuOpen = false
+    pcall(function() menuOpen = GuiService.MenuIsOpen end)
+    local viewport = camera.ViewportSize
+    local anyVisible = false
+    for character, entry in pairs(Controller.Entries) do
+        if not character.Parent then
+            clearCharacter(character)
+        else
+            local boxCF, boxSize = character:GetBoundingBox()
+            local half = boxSize * 0.5
+            local minX, minY = math.huge, math.huge
+            local maxX, maxY = -math.huge, -math.huge
+            local inFront = false
+            for x = -1, 1, 2 do
+                for y = -1, 1, 2 do
+                    for z = -1, 1, 2 do
+                        local corner = boxCF:PointToWorldSpace(Vector3.new(
+                            half.X * x, half.Y * y, half.Z * z
+                        ))
+                        local point = camera:WorldToViewportPoint(corner)
+                        if point.Z > 0 then
+                            inFront = true
+                            minX, minY = math.min(minX, point.X), math.min(minY, point.Y)
+                            maxX, maxY = math.max(maxX, point.X), math.max(maxY, point.Y)
+                        end
+                    end
+                end
+            end
+            local onScreen = inFront and maxX >= 0 and minX <= viewport.X
+                and maxY >= 0 and minY <= viewport.Y
+            if onScreen then anyVisible = true end
+            if entry.Highlight and entry.Highlight.Parent then
+                entry.Highlight.Enabled = Config.Enabled and not menuOpen and onScreen
+            end
+        end
+    end
+    if Controller.Shader then
+        Controller.Shader.Visible = Config.Enabled and not menuOpen and anyVisible
+    end
+end
+
+connect(game:GetService("RunService").RenderStepped, updateShaderVisibility)
+
+for _, player in ipairs(Players:GetPlayers()) do watchPlayer(player) end
+print("[CrazyCoolChams] Loaded | F6 toggle | End unload")
